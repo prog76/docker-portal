@@ -1,0 +1,48 @@
+# docker-portal — unified container portal: metrics, logs, exec, web, lifecycle.
+#
+# Runs on the docker host network so it is reachable at <host>:9099 and can
+# reach every container's published ports. The Docker socket grants powerful
+# Docker API access; mounting it read-only does not make Docker operations read-only.
+#
+# Run:  docker compose -f docker-portal/docker-compose.yml up -d
+# Then open: http://<docker-host>:9099
+#
+# Metrics history is held in memory and is discarded when the container stops.
+#
+# Socket aliases (SCOUT_DOCKER_*): suffix becomes alias name, value is daemon URL.
+#   SCOUT_DOCKER_private=unix:///var/run/docker.sock
+#   SCOUT_DOCKER_remote=tcp://docker-host:2375
+#
+# Ingress hostnames (SCOUT_INGRESS_*): suffix becomes alias name, value is hostname
+# reachable from the browser for that socket's published ports.
+#   SCOUT_INGRESS_private=docker-host
+#   SCOUT_INGRESS_remote=remote-docker-host
+#
+# Containers opt in to metrics scraping with labels:
+#   prometheus.io/scrape=true, prometheus.io/port=<port> (+ optional path).
+#
+# Cron schedule label (optional):
+#   docker-portal.cron.schedule=<cron expression>  — marks container as cron-started
+services:
+  docker-portal:
+    image: ghcr.io/prog76/docker-portal:latest
+    container_name: docker-portal
+    network_mode: host
+    restart: unless-stopped
+    working_dir: /app
+    command: ["python3", "/app/scout.py"]
+    env_file:
+      - .env
+    environment:
+      - SCOUT_INTERVAL=15
+      - SCOUT_PORT=9099
+      - SCOUT_DATA_DIR=/app/data
+      - SCOUT_WS_PORT=9100
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /usr/bin/docker:/usr/bin/docker:ro
+    # Opt-in to Prometheus metrics scraping via /metrics endpoint on port 9099
+    labels:
+      - "prometheus.io/scrape=true"
+      - "prometheus.io/port=9099"
+      - "prometheus.io/path=/metrics"

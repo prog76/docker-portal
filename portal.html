@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Docker Portal</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --border: #e2e8f0;
+    --text: #1e293b;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --chip-run: #dcfce7;
+    --chip-run-txt: #166534;
+    --chip-stop: #fee2e2;
+    --chip-stop-txt: #991b1b;
+    --chip-unk: #e2e8f0;
+    --chip-unk-txt: #475569;
+    --dim: #94a3b8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #60a5fa;
+      --chip-run: #064e3b;
+      --chip-run-txt: #bbf7d0;
+      --chip-stop: #450a0a;
+      --chip-stop-txt: #fca5a5;
+      --chip-unk: #1e293b;
+      --chip-unk-txt: #cbd5e1;
+      --dim: #64748b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; padding: 0; background: var(--bg); color: var(--text); overflow: hidden; }
+
+  /* Top nav: persistent tabs only, no hamburger */
+  .nav { height: 44px; background: var(--surface); border-bottom: 1px solid var(--border); display: flex; align-items: center; padding: 0 12px; position: sticky; top: 0; z-index: 100; gap: 8px; overflow-x: auto; }
+  .version-badge { font-size: 11px; color: var(--muted); margin-left: auto; padding: 2px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); white-space: nowrap; }
+  .tabs-flex { display: flex; gap: 4px; align-items: center; flex-shrink: 0; overflow-x: auto; }
+  .tab { font-size: 12px; padding: 4px 10px; border-radius: 6px 6px 0 0; cursor: pointer; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-bottom: none; transition: all 0.15s; white-space: nowrap; position: relative; }
+  .tab.active { background: var(--accent); color: #ffffff; border-color: var(--accent); border-bottom: 1px solid var(--accent); }
+  .tab:not(.active):not(.persistent):hover { background: mix(var(--accent), var(--surface), 85%); color: var(--text); }
+  .tab.persistent { background: var(--accent); color: #ffffff; border-color: var(--accent); border-bottom: 1px solid var(--accent); cursor: default; }
+  .tab.persistent:hover { background: var(--accent-hover); }
+  .tab.close { font-size: 16px; padding: 2px 6px; line-height: 1; min-width: auto; width: 22px; text-align: center; }
+  .tab.close:hover { background: var(--chip-stop); color: var(--chip-stop-txt); }
+
+  .main { padding: 0; overflow: hidden; position: fixed; top: 0; left: 0; right: 0; bottom: 0; display: grid; grid-template-rows: 44px 1fr; }
+  .nav { grid-row: 1; }
+  #views { grid-row: 2; min-height: 0; overflow: hidden; position: relative; }
+
+  .view { display: none; width: 100%; height: 100%; display: flex; flex-direction: column; }
+  .view.active { display: flex; min-height: 0; }
+
+  .empty-state { text-align: center; padding: 80px 20px; color: var(--muted); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin: 16px 20px; display: flex; flex-direction: column; }
+  .card-header { font-weight: 600; font-size: 14px; color: var(--text); display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-shrink: 0; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid mix(var(--border), var(--bg), 60%); text-align: left; vertical-align: middle; }
+  th { background: mix(var(--surface), var(--bg), 90%); font-weight: 600; color: var(--muted); font-size: 10px; text-transform: uppercase; }
+  tr:nth-child(even) td { background: mix(var(--surface), var(--bg), 97%); }
+  tr:hover td { background: mix(var(--accent), var(--bg), 96%); }
+  .container-table tr:hover td { background: rgba(255, 255, 255, 0.08); }
+
+  .btn-toolbar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .btn { font-size: 13px; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font-weight: 500; }
+  .btn.primary { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+  .btn.primary:hover { background: var(--accent-hover); }
+  .btn:hover:not(.primary) { background: mix(var(--accent), var(--surface), 92%); border-color: var(--accent); }
+  .btn-sm { font-size: 11px; padding: 3px 8px; }
+
+  .action-btn {
+    background: transparent;
+    border: none;
+    padding: 2px 6px;
+    font-size: 16px;
+    cursor: pointer;
+    line-height: 1;
+    opacity: 0.8;
+  }
+  .action-btn:hover { opacity: 1; background: rgba(0,0,0,0.06); border-radius: 4px; }
+  .action-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+
+  .chip { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 10px; font-weight: 600; margin-right: 4px; }
+  .chip.ok { background: var(--chip-run); color: var(--chip-run-txt); }
+  .chip.stop { background: var(--chip-stop); color: var(--chip-stop-txt); }
+  .chip.unk { background: var(--chip-unk); color: var(--chip-unk-txt); }
+  .chip.cron { background: #7c3aed; color: #f0f9ff; }
+
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: mix(var(--surface), var(--bg), 95%); padding: 1px 5px; border-radius: 4px; }
+  .mono-small { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+
+  .placeholder { color: var(--muted); font-size: 13px; line-height: 1.5; padding: 20px 0; }
+  .placeholder b { color: var(--text); }
+
+  .chart-wrap { display: flex; flex-direction: column; margin: 10px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 20px; min-height: 240px; flex-shrink: 0; overflow: visible; }
+  .chart-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+  .series-groups { display: inline-flex; flex-wrap: wrap; gap: 10px; margin-left: 12px; font-size: 11px; font-weight: 400; }
+  .series-group-toggle { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; color: var(--text); }
+  .series-group-toggle input { margin: 0; accent-color: var(--accent); }
+  .series-show-hidden { padding: 2px 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--muted); font: inherit; cursor: pointer; }
+
+  .term-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; flex: 1; margin: 0 16px; display: flex; flex-direction: column; overflow: hidden; min-height: 0; }
+  .term-header { padding: 8px 12px; border-bottom: 1px solid var(--border); background: mix(var(--surface), var(--bg), 95%); font-size: 12px; font-weight: 600; color: var(--text); display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-shrink: 0; }
+  .term-body { flex: 1; min-height: 0; overflow: hidden; }
+  #terminal, [id^="terminal-"] { width: 100%; height: 100%; display: block; flex: 1; min-height: 0; }
+  .term-status { font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+  .web-card { height: 100%; display: flex; flex-direction: column; margin: 0 16px; }
+  .web-frame { flex: 1; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+  .web-loading { color: var(--muted); padding: 40px; text-align: center; }
+  .web-error { color: var(--chip-stop-txt); padding: 20px; text-align: center; }
+
+  .logs-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; flex: 1; margin: 0 16px; display: flex; flex-direction: column; overflow: hidden; min-height: 0; }
+  .logs-body { flex: 1; min-height: 0; overflow: auto; padding: 0; background: #0b0c10; color: #c0c0c0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.4; border-radius: 8px; border: 1px solid var(--border); }
+  .logs-line { padding: 2px 8px; white-space: pre-wrap; word-wrap: break-word; border-bottom: 1px solid #1a1b26; }
+  .logs-line:nth-child(even) { background: #12141d; }
+  .logs-err { color: #ff6b6b; }
+  .logs-ts { color: #888; margin-right: 6px; user-select: none; }
+  .logs-follow-indicator { color: var(--muted); font-size: 10px; margin-left: 8px; }
+  .logs-follow-indicator.following { color: #059669; }
+  .logs-loading { color: var(--muted); padding: 20px; text-align: center; }
+
+  /* Stat delta indicators */
+  .stat-dim { color: var(--muted); }
+  .stat-up { color: #16a34a; font-weight: bold; }
+  .stat-down { color: #dc2626; font-weight: bold; }
+  .stat-delta { font-size: 10px; margin-left: 4px; width: 12px; display: inline-block; text-align: center; }
+  .stat-delta.stat-empty { opacity: 0; }
+
+  /* uPlot legend: horizontal inline, colored markers matching line colors */
+  .u-legend .u-marker { width: 8px; height: 8px; border-radius: 50%; border-width: 2px !important; vertical-align: middle !important; }
+  .u-legend { display: flex !important; flex-direction: column !important; gap: 4px !important; margin: 0 !important; }
+  .u-legend .u-series { display: flex !important; flex-direction: row !important; align-items: center !important; gap: 6px !important; margin: 0 !important; white-space: nowrap !important; }
+  .u-legend .u-series th { display: contents !important; }
+  .u-legend .u-series td { display: contents !important; }
+  .u-legend.u-inline { display: flex !important; flex-direction: row !important; flex-wrap: wrap !important; gap: 8px !important; text-align: left !important; margin: 0 !important; }
+  .u-legend.u-inline .u-series { display: flex !important; flex-direction: row !important; align-items: center !important; gap: 4px !important; margin: 0 !important; white-space: nowrap !important; }
+  .u-legend.u-inline .u-series th { display: contents !important; }
+  .u-legend.u-inline .u-series td { display: contents !important; }
+  .u-legend.u-inline .u-label { display: inline-block !important; }
+  .u-legend.u-inline .u-series td.u-value { display: none !important; }
+  /* uPlot root fills flex column in chart-wrap */
+  .uplot { height: auto !important; flex: none !important; min-height: 0 !important; position: relative !important; }
+  .chart-wrap canvas { display: block !important; position: relative !important; margin: 0 !important; padding: 0 !important; }
+  .u-under { display: none !important; }
+
+  /* All-containers table: fill visible area, scroll internally */
+  #views .view.active > .card { flex: 1; min-height: 0; margin: 0; border-radius: 0; display: flex; flex-direction: column; }
+  #views .view.active > .card > .wrap { overflow: auto; flex: 1; min-height: 0; }
+
+  /* Sortable header styling */
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { background: rgba(0,0,0,0.04); }
+  .sort-dir { opacity: 0.6; font-size: 0.8em; margin-left: 4px; }
+
+  /* Terminal view: fill viewport height */
+  .term-card { flex: 1; margin: 0; border-radius: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+  .term-body { flex: 1; min-height: 0; overflow: hidden; }
+  #terminal, [id^="terminal-"] { width: 100%; height: 100%; display: block; }
+
+  /* Logs view: fill viewport height */
+  .logs-card { flex: 1; margin: 0; border-radius: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+  .logs-body { flex: 1; min-height: 0; overflow: auto; }
+</style>
+<link rel="stylesheet" href="/static/uPlot.min.css">
+<link rel="stylesheet" href="/static/xterm.min.css">
+<style>
+/* Make xterm fill its container so xterm-screen matches term-body height */
+.xterm-viewport { padding: 0 !important; }
+.xterm .xterm-viewport { padding: 0 !important; }
+.xterm-screen { width: 100% !important; height: 100% !important; }
+</style>
+<script defer src="/static/uPlot.iife.min.js"></script>
+<script defer src="/static/xterm.js"></script>
+</head>
+<body>
+
+<div class="nav" id="nav">
+  <div class="tabs-flex" id="tabs-flex"></div>
+  <div class="version-badge" id="version-badge">v2</div>
+</div>
+
+<div class="main">
+  <div id="views"></div>
+</div>
+
+<script src="/static/portal-core.js"></script>
+<script src="/static/portal-charts.js"></script>
+<script src="/static/portal-views.js"></script>
+
+</body>
+</html>

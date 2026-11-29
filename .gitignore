@@ -1,0 +1,9 @@
+# Machine-specific configuration
+.env
+.env.*
+!.env.example
+
+# Runtime data and Python artifacts
+/data/
+__pycache__/
+*.py[cod]
