@@ -1,0 +1,42 @@
+{
+  "private/planner-demo-host": [
+    {
+      "name": "Planner Studio",
+      "port": 5274,
+      "path": "/"
+    },
+    {
+      "name": "Building Editor",
+      "port": 5274,
+      "path": "/building"
+    }
+  ],
+  "private/compose-gateway-1": [
+    {
+      "name": "Hermes Webapp",
+      "port": 9120,
+      "path": "/"
+    }
+  ],
+  "private/compose-cline-proxy-1": [
+    {
+      "name": "cline-proxy",
+      "port": 8787,
+      "path": "/"
+    }
+  ],
+  "private/compose-agent-canvas-1": [
+    {
+      "name": "Agent Canvas",
+      "port": 39821,
+      "path": "/"
+    }
+  ],
+  "private/bonds-adviser-bond-adviser-1": [
+    {
+      "name": "Bonds Adviser",
+      "port": 8081,
+      "path": "/"
+    }
+  ]
+}

@@ -5,6 +5,7 @@ FROM ${PYTHON_SLIM_BASE}
 RUN pip install --no-cache-dir websockets
 
 COPY scout.py /app/scout.py
+COPY portal_web.py portal_lifecycle.py web-endpoints.json /app/
 COPY portal.html /app/portal.html
 COPY static/ /app/static/
 

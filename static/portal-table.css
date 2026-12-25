@@ -1,0 +1,33 @@
+/* Keep lifecycle and action buttons together on narrow screens. */
+.container-table td.life-controls,
+.container-table td.row-actions,
+.container-table th.sortable,
+.container-table td.stat-cpu,
+.container-table td.stat-mem,
+.container-table td.stat-netrx,
+.container-table td.stat-nettx { white-space: nowrap; }
+
+.stat-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.stat-value .stat-delta {
+  display: inline-block;
+  flex: 0 0 12px;
+  width: 12px;
+  margin: 0;
+  text-align: center;
+}
+.stat-value .stat-number { display: inline-block; min-width: 10ch; }
+.stat-cpu .stat-number { min-width: 6ch; }
+#table-sort {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 5px;
+}

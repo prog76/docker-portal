@@ -1,6 +1,6 @@
 const ICON = { exec: '💻', logs: '📋', web: '🌐', metrics: '📊' };
 const LABEL = { exec: 'exec', logs: 'logs', web: 'web', metrics: 'metrics' };
-const VERSION = '63';
+const VERSION = '65';
 
 // Capture JS errors for test detection
 window.__js_errors = [];
@@ -92,26 +92,20 @@ function sortTable(key) {
 
 // Format a stat value with delta indicator vs previous reading
 function fmtStat(key, value, prev) {
-  if (!value || value === '—') return '<span class="stat-dim">—</span>';
-  let html = escapeHtml(value);
-  let deltaHtml = '';
-  let hasDelta = false;
-  if (prev != null && prev !== '—' && prev !== value) {
-    try {
-      const curNum = parseFloat(value.replace(/[^\d.]/g, ''));
-      const prevNum = parseFloat(prev.replace(/[^\d.]/g, ''));
-      if (!isNaN(curNum) && !isNaN(prevNum) && curNum !== prevNum) {
-        const dir = curNum > prevNum ? '↑' : '↓';
-        const cls = curNum > prevNum ? 'stat-up' : 'stat-down';
-        deltaHtml = ` <span class="stat-delta ${cls}" title="${prev} → ${value}">${dir}</span>`;
-        hasDelta = true;
-      }
-    } catch (e) { /* ignore delta parse errors */ }
+  let direction = '';
+  let title = '';
+  if (value && value !== '—' && prev && prev !== '—') {
+    const current = key === 'cpu' ? parsePerc(value) : parseBytes(value);
+    const previous = key === 'cpu' ? parsePerc(prev) : parseBytes(prev);
+    if (current !== previous) {
+      direction = current > previous ? 'stat-up' : 'stat-down';
+      title = ' title="' + escapeHtml(prev + ' → ' + value) + '"';
+    }
   }
-  if (!hasDelta) {
-    deltaHtml = ' <span class="stat-delta stat-empty"></span>';
-  }
-  return deltaHtml + html;
+  const arrow = direction === 'stat-up' ? '↑' : direction === 'stat-down' ? '↓' : '';
+  return '<span class="stat-value"><span class="stat-delta ' + direction + '"' + title +
+    ' aria-hidden="true">' + arrow + '</span><span class="stat-number">' +
+    escapeHtml(value || '—') + '</span></span>';
 }
 
 function wsUrl(socket, container) {
@@ -121,22 +115,30 @@ function wsUrl(socket, container) {
   return `${proto}//${host}:${port}/terminal/${encodeURIComponent(socket)}/${encodeURIComponent(container)}`;
 }
 
+let inventoryRequest = null;
+let resourcePolling = false;
+function renderInventory() {
+  const view = document.getElementById('view-' + PERSISTENT_TAB_ID);
+  if (view) { view.replaceChildren(); buildAllView(view); }
+}
 async function loadData() {
-  try {
-    const [cResp, sResp] = await Promise.all([
-      fetch('/api/containers'),
-      fetch('/api/snapshot'),
-    ]);
-    const cData = await cResp.json();
-    const sData = await sResp.json();
-    buildContainers(cData.containers || [], sData || {});
-    document.getElementById('version-badge').textContent = 'v' + VERSION;
-    fetchStats();
-  } catch (e) {
-    console.error('loadData error', e);
-    renderTabs();
-    renderViews();
-  }
+  if (inventoryRequest) return inventoryRequest;
+  inventoryRequest = (async () => {
+    try {
+      const r = await fetch('/api/containers', {signal: AbortSignal.timeout(15000)});
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = await r.json();
+      if (!Array.isArray(data.containers)) throw new Error('Invalid inventory');
+      buildContainers(data.containers, {});
+      document.getElementById('version-badge').textContent = 'v' + VERSION;
+      renderInventory();
+      return data.containers;
+    } catch (e) {
+      console.error('Inventory refresh failed', e);
+      throw e;
+    } finally { inventoryRequest = null; }
+  })();
+  return inventoryRequest;
 }
 
 function buildContainers(containersList, snapshot) {
@@ -150,7 +152,8 @@ function buildContainers(containersList, snapshot) {
       prometheus_port: c.prometheus_port || null,
       prometheus_path: c.prometheus_path || '/metrics',
       has_metrics: !!c.has_metrics,
-      has_web: !!c.has_web,
+      has_web: !!c.has_web || !!c.web_endpoints?.length,
+      web_endpoints: c.web_endpoints || [],
       published_ports: c.published_ports || [],
       ingress_host: c.ingress_host || '',
       targets: c.targets || [],
@@ -315,7 +318,26 @@ function buildAllView(parent) {
   const header = document.createElement('div');
   header.className = 'card-header';
   header.innerHTML = `<div>All containers (${containers.length})</div>
-    <div class="btn-toolbar"><button class="btn primary btn-sm" onclick="loadData()">↻ refresh</button></div>`;
+    <div class="btn-toolbar"><label>Sort <select id="table-sort" aria-label="Sort containers">
+      <option value="name">Name</option><option value="controls">Controls · running/stopped</option>
+      <option value="actions">Actions · web/metrics</option><option value="web">Web available</option>
+      <option value="metrics">Metrics available</option></select></label>
+      <button class="btn btn-sm" id="sort-direction" title="Reverse sort direction">↕</button>
+      <label><input id="resource-polling" type="checkbox"> Resource polling</label><button class="btn primary btn-sm" id="inventory-refresh">↻ refresh</button></div>`;
+  const sortSelect = header.querySelector('#table-sort');
+  sortSelect.value = ['name','controls','actions','web','metrics'].includes(sortKey) ? sortKey : (sortKey ? '' : 'name');
+  sortSelect.onchange = () => { sortKey = null; sortTable(sortSelect.value); };
+  header.querySelector('#sort-direction').textContent = sortDir > 0 ? '↑' : '↓';
+  header.querySelector('#sort-direction').onclick = () => {
+    if (!sortKey) { sortKey = 'name'; sortDir = 1; }
+    sortTable(sortKey);
+  };
+  header.querySelector('#resource-polling').checked = resourcePolling;
+  header.querySelector('#resource-polling').onchange = e => {
+    resourcePolling = e.target.checked;
+    if (resourcePolling) fetchStats();
+  };
+  header.querySelector('#inventory-refresh').onclick = () => loadData().catch(e => lifecycleNotice(e.message, true));
   card.appendChild(header);
 
   const wrap = document.createElement('div');
@@ -343,8 +365,8 @@ function buildAllView(parent) {
     <th onclick="sortTable('ports')" class="sortable">Ports ${sortIcon('ports')}</th>
     <th onclick="sortTable('uptime')" class="sortable">Uptime ${sortIcon('uptime')}</th>
     <th onclick="sortTable('compose')" class="sortable">Compose ${sortIcon('compose')}</th>
-    <th>Controls</th>
-    <th>Actions</th>
+    <th onclick="sortTable('controls')" class="sortable">Controls ${sortIcon('controls')}</th>
+    <th onclick="sortTable('actions')" class="sortable">Actions ${sortIcon('actions')}</th>
   </tr>`;
   table.appendChild(thead);
 
@@ -354,6 +376,11 @@ function buildAllView(parent) {
     let av, bv;
     switch (sortKey) {
       case 'name': av = a.name; bv = b.name; break;
+      case 'controls': av = a.state === 'running' ? 0 : 1; bv = b.state === 'running' ? 0 : 1; break;
+      case 'actions': av = (a.has_web ? 0 : 2) + (a.has_metrics ? 0 : 1);
+        bv = (b.has_web ? 0 : 2) + (b.has_metrics ? 0 : 1); break;
+      case 'web': av = a.has_web ? 0 : 1; bv = b.has_web ? 0 : 1; break;
+      case 'metrics': av = a.has_metrics ? 0 : 1; bv = b.has_metrics ? 0 : 1; break;
       case 'image': av = a.image; bv = b.image; break;
       case 'socket': av = a.socket; bv = b.socket; break;
       case 'cron': av = a.cron_schedule || ''; bv = b.cron_schedule || ''; break;
@@ -385,7 +412,7 @@ function buildAllView(parent) {
     }
     if (av < bv) return -1 * sortDir;
     if (av > bv) return 1 * sortDir;
-    return 0;
+    return a.name.localeCompare(b.name) || a.socket.localeCompare(b.socket);
   });
   sorted.forEach(c => {
     const tr = document.createElement('tr');
@@ -396,29 +423,31 @@ function buildAllView(parent) {
     const uptimeTxt = fmtUptime(c.started_at);
 
     const lifeCell = document.createElement('td');
+    lifeCell.className = 'life-controls';
     const startBtn = document.createElement('button');
     startBtn.className = 'action-btn';
     startBtn.title = 'start';
     startBtn.textContent = '▶️';
-    startBtn.disabled = c.state === 'running';
+    startBtn.disabled = pendingLifecycle.has(lifecycleKey(c.socket, c.name)) || c.state === 'running';
     startBtn.onclick = (e) => { e.stopPropagation(); e.preventDefault(); doLifecycle(c.socket, c.name, 'start', startBtn); };
     const stopBtn = document.createElement('button');
     stopBtn.className = 'action-btn';
     stopBtn.title = 'stop';
     stopBtn.textContent = '⏹️';
-    stopBtn.disabled = c.state !== 'running';
+    stopBtn.disabled = pendingLifecycle.has(lifecycleKey(c.socket, c.name)) || c.state !== 'running';
     stopBtn.onclick = (e) => { e.stopPropagation(); e.preventDefault(); doLifecycle(c.socket, c.name, 'stop', stopBtn); };
     const restartBtn = document.createElement('button');
     restartBtn.className = 'action-btn';
     restartBtn.title = 'restart';
     restartBtn.textContent = '🔄';
-    restartBtn.disabled = c.state !== 'running';
+    restartBtn.disabled = pendingLifecycle.has(lifecycleKey(c.socket, c.name)) || c.state !== 'running';
     restartBtn.onclick = (e) => { e.stopPropagation(); e.preventDefault(); doLifecycle(c.socket, c.name, 'restart', restartBtn); };
     lifeCell.appendChild(startBtn);
     lifeCell.appendChild(stopBtn);
     lifeCell.appendChild(restartBtn);
 
     const actCell = document.createElement('td');
+    actCell.className = 'row-actions';
     const makeBtn = (key, title, handler) => {
       const btn = document.createElement('button');
       btn.className = 'action-btn ' + key;
@@ -439,10 +468,10 @@ function buildAllView(parent) {
       <td>${cronChip}</td>
       <td class="mono-small">${memTxt}</td>
       <td class="mono-small">${cpuTxt}</td>
-      <td class="mono-small stat-cpu" data-socket="${escapeHtml(c.socket)}" data-container="${escapeHtml(c.name)}">—</td>
-      <td class="mono-small stat-mem" data-socket="${escapeHtml(c.socket)}" data-container="${escapeHtml(c.name)}">—</td>
-      <td class="mono-small stat-netrx" data-socket="${escapeHtml(c.socket)}" data-container="${escapeHtml(c.name)}">—</td>
-      <td class="mono-small stat-nettx" data-socket="${escapeHtml(c.socket)}" data-container="${escapeHtml(c.name)}">—</td>
+      <td class="mono-small stat-cpu" data-socket="${escapeHtml(c.socket)}" data-container="${escapeHtml(c.name)}">${fmtStat('cpu', '—')}</td>
+      <td class="mono-small stat-mem" data-socket="${escapeHtml(c.socket)}" data-container="${escapeHtml(c.name)}">${fmtStat('mem', '—')}</td>
+      <td class="mono-small stat-netrx" data-socket="${escapeHtml(c.socket)}" data-container="${escapeHtml(c.name)}">${fmtStat('netrx', '—')}</td>
+      <td class="mono-small stat-nettx" data-socket="${escapeHtml(c.socket)}" data-container="${escapeHtml(c.name)}">${fmtStat('nettx', '—')}</td>
       <td class="mono-small">${portsTxt}</td>
       <td class="mono-small">${uptimeTxt}</td>
       <td class="mono-small">${c.compose_files && c.compose_files.length ? c.compose_files.map(f => escapeHtml(f)).join('<br>') : '—'}</td>`;
@@ -465,7 +494,7 @@ function buildAllView(parent) {
       const txCell = card.querySelector(`.stat-nettx[data-socket="${escapeCss(c.socket)}"][data-container="${escapeCss(c.name)}"]`);
       const prev = prevStats.get(key);
       if (cpuCell) cpuCell.innerHTML = fmtStat('cpu', cached.cpu, prev && prev.cpu);
-      if (memCell) memCell.innerHTML = fmtStat('mem', cached.memPerc ? (cached.memPerc + ' / ' + cached.mem) : cached.mem, prev && prev.mem);
+      if (memCell) memCell.innerHTML = fmtStat('mem', cached.mem, prev && prev.mem);
       if (rxCell) rxCell.innerHTML = fmtStat('netrx', cached.netRx, prev && prev.netRx);
       if (txCell) txCell.innerHTML = fmtStat('nettx', cached.netTx, prev && prev.netTx);
     }
@@ -476,26 +505,14 @@ function buildAllView(parent) {
 }
 
 function buildWebView(container, tabId, parent) {
-  const card = document.createElement('div');
-  card.className = 'web-card';
-  card.style.height = '100%';
-  card.style.display = 'flex';
-  card.style.flexDirection = 'column';
-
-  const header = document.createElement('div');
-  header.className = 'card-header';
-  header.innerHTML = `<div>${ICON.web} ${escapeHtml(container.name)} <span class="chip ${container.state}">${container.state}</span> <span class="mono-small">${escapeHtml(container.socket)}</span> <span class="mono-small">${escapeHtml(container.image)}</span></div>`;
-  card.appendChild(header);
-
-  const frame = document.createElement('iframe');
-  frame.className = 'web-frame';
-  frame.id = 'web-frame-' + tabId;
-  frame.src = 'http://' + container.ingress_host + ':' + container.published_ports[0] + '/';
-  frame.setAttribute('sandbox', 'allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals');
-  card.appendChild(frame);
-
-  if (parent) parent.appendChild(card);
-  return card;
+  const loading = document.createElement('div');
+  loading.className = 'placeholder';
+  loading.textContent = 'Loading web view…';
+  parent.appendChild(loading);
+  import('/static/portal-web.js').then(m => {
+    loading.remove();
+    m.mountWebView(container, tabId, parent);
+  }).catch(e => { loading.textContent = 'Web view failed: ' + e.message; });
 }
 
 function buildLogsView(container, tabId, parent) {
@@ -517,53 +534,90 @@ function buildLogsView(container, tabId, parent) {
   card.appendChild(body);
 
   if (parent) parent.appendChild(card);
-  refreshLogs(tabId, container.socket, container.name, true);
+  refreshLogs(tabId, container.socket, container.name);
   return card;
 }
 
-let followTimers = {};
+let logStreams = {};
 
-async function refreshLogs(tabId, socket, container, follow = false) {
+function appendLogLine(body, rawLine) {
+  if (!rawLine) return;
+  const match = rawLine.match(/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\s?(.*)$/);
+  const line = document.createElement('div');
+  line.className = 'logs-line';
+  if (match) {
+    const stamp = document.createElement('span');
+    stamp.className = 'logs-ts';
+    stamp.textContent = match[1].slice(11, 19);
+    line.appendChild(stamp);
+    line.appendChild(document.createTextNode(match[2]));
+  } else {
+    line.textContent = rawLine;
+  }
+  body.appendChild(line);
+  while (body.children.length > 1000) body.removeChild(body.firstChild);
+}
+
+async function refreshLogs(tabId, socket, container) {
   const body = document.getElementById('logs-body-' + tabId);
-  const followBtn = document.getElementById('logs-follow-' + tabId);
-  const followInd = document.getElementById('logs-follow-indicator-' + tabId);
   if (!body) return;
   try {
     const r = await fetch(`/api/logs/${encodeURIComponent(socket)}/${encodeURIComponent(container)}`);
     const text = await r.text();
     const lines = text.split('\n').filter(l => l.length > 0);
-    if (lines.length === 0) {
-      body.innerHTML = '<div class="logs-line">(no log output)</div>';
-    } else {
-      body.innerHTML = lines.map(l => '<div class="logs-line"><span class="logs-ts">' + escapeHtml(new Date().toLocaleTimeString()) + '</span>' + escapeHtml(l) + '</div>').join('');
-    }
+    body.replaceChildren();
+    if (lines.length === 0) body.innerHTML = '<div class="logs-line">(no log output)</div>';
+    else lines.forEach(line => appendLogLine(body, line));
     body.scrollTop = body.scrollHeight;
-    if (followBtn) { followBtn.textContent = '⏹ stop'; followBtn.className = 'btn primary'; }
-    if (followInd) { followInd.textContent = 'following'; followInd.className = 'logs-follow-indicator following'; }
-    if (follow) {
-      followTimers[tabId] = setTimeout(() => refreshLogs(tabId, socket, container, true), 3000);
-    }
   } catch (e) {
     body.innerHTML = '<div class="logs-line logs-err">Error loading logs: ' + escapeHtml(String(e)) + '</div>';
   }
 }
 
-function toggleFollow(tabId, socket, container) {
+async function toggleFollow(tabId, socket, container) {
   const btn = document.getElementById('logs-follow-' + tabId);
   const ind = document.getElementById('logs-follow-indicator-' + tabId);
-  if (followTimers[tabId]) {
-    clearTimeout(followTimers[tabId]);
-    delete followTimers[tabId];
+  if (logStreams[tabId]) {
+    logStreams[tabId].abort();
+    delete logStreams[tabId];
     btn.textContent = '⏵ follow';
     btn.className = 'btn';
     ind.textContent = 'off';
     ind.className = 'logs-follow-indicator';
   } else {
+    const body = document.getElementById('logs-body-' + tabId);
+    const controller = new AbortController();
+    logStreams[tabId] = controller;
     btn.textContent = '⏹ stop';
     btn.className = 'btn primary';
     ind.textContent = 'following';
     ind.className = 'logs-follow-indicator following';
-    refreshLogs(tabId, socket, container, true);
+    try {
+      const r = await fetch(`/api/logs/${encodeURIComponent(socket)}/${encodeURIComponent(container)}?follow=1`, {signal: controller.signal});
+      if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+      const reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = '';
+      while (true) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        pending += decoder.decode(value, {stream: true});
+        const lines = pending.split('\n');
+        pending = lines.pop();
+        lines.forEach(line => appendLogLine(body, line));
+        body.scrollTop = body.scrollHeight;
+      }
+    } catch (e) {
+      if (e.name !== 'AbortError') appendLogLine(body, 'Log stream ended: ' + String(e));
+    } finally {
+      if (logStreams[tabId] === controller) {
+        delete logStreams[tabId];
+        btn.textContent = '⏵ follow';
+        btn.className = 'btn';
+        ind.textContent = 'off';
+        ind.className = 'logs-follow-indicator';
+      }
+    }
   }
 }
 
@@ -644,25 +698,6 @@ async function fetchStats() {
             if (rxCell) rxCell.innerHTML = fmtStat('netrx', cached.netRx, prevData && prevData.netRx);
             if (txCell) txCell.innerHTML = fmtStat('nettx', cached.netTx, prevData && prevData.netTx);
 
-            // Drive life-button enable/disable from uptime metric sign:
-            //   uptime > 0  -> container running  -> enable stop/restart, disable start
-            //   uptime <= 0 -> container stopped  -> enable start, disable stop/restart
-            if (cpuCell) {
-              const row = cpuCell.closest('tr');
-              if (row) {
-                const lifeBtns = Array.from(row.querySelectorAll('.action-btn[title="start"], .action-btn[title="stop"], .action-btn[title="restart"]'));
-                const isRunning = uptimeSec > 0;
-                lifeBtns.forEach(b => {
-                  if (b.title === 'start') {
-                    b.disabled = isRunning;
-                    b.style.opacity = isRunning ? '0.3' : '0.8';
-                  } else {
-                    b.disabled = !isRunning;
-                    b.style.opacity = isRunning ? '0.8' : '0.3';
-                  }
-                });
-              }
-            }
           } catch (e) {
             // ignore per-container errors
           }
@@ -753,28 +788,39 @@ function openSubtab(containerName, viewKey, label, displayName, c) {
   }
 }
 
+const pendingLifecycle = new Set();
+function lifecycleKey(socket, name) { return JSON.stringify([socket, name]); }
+function lifecycleNotice(message, error = false) {
+  let el = document.getElementById('lifecycle-notice');
+  if (!el) {
+    el = document.createElement('div'); el.id = 'lifecycle-notice';
+    el.setAttribute('role', 'status');
+    Object.assign(el.style, {position:'fixed', bottom:'12px', right:'12px', zIndex:1000,
+      padding:'10px 14px', borderRadius:'6px', maxWidth:'460px', color:'white'});
+    document.body.appendChild(el);
+  }
+  el.textContent = message;
+  el.style.background = error ? '#991b1b' : '#166534';
+  clearTimeout(el.dismissTimer);
+  if (!error) el.dismissTimer = setTimeout(() => el.remove(), 3500);
+}
 async function doLifecycle(socket, container, action, btn) {
+  const key = lifecycleKey(socket, container);
+  if (pendingLifecycle.has(key)) return;
+  pendingLifecycle.add(key);
+  if (btn) Array.from(btn.parentElement.querySelectorAll('.action-btn')).forEach(b => b.disabled = true);
+  lifecycleNotice(action + ' requested for ' + container + '…');
   try {
-    // Visual feedback: disable all life buttons during the fetch
-    const lifeCell = btn ? btn.parentElement : null;
-    const lifeBtns = lifeCell ? Array.from(lifeCell.querySelectorAll('.action-btn')) : [];
-    lifeBtns.forEach(b => { b.disabled = true; b.style.opacity = '0.5'; });
-
-    const r = await fetch(`/api/container/${encodeURIComponent(socket)}/${encodeURIComponent(container)}/${action}`, { method: 'GET' });
-    const text = await r.text();
-    if (!r.ok) {
-      lifeBtns.forEach(b => { b.disabled = false; b.style.opacity = '0.8'; });
-      alert(action + ' failed: ' + text);
-      return;
-    }
-    // Button state is now driven by the uptime metric sign in fetchStats()
-    // (runs every 5s). No need to poll the Docker API here — the metric
-    // flips sign as soon as the container state converges.
+    const m = await import('/static/portal-lifecycle.js');
+    const before = containers.find(c => c.socket === socket && c.name === container);
+    await m.performLifecycle({socket, container, action, before, refresh: loadData});
+    lifecycleNotice(action + ' completed for ' + container);
   } catch (e) {
-    if (lifeCell) {
-      Array.from(lifeCell.querySelectorAll('.action-btn')).forEach(b => { b.disabled = false; b.style.opacity = '0.8'; });
-    }
-    alert(action + ' error: ' + e);
+    lifecycleNotice(action + ' for ' + container + ': ' + e.message, true);
+  } finally {
+    pendingLifecycle.delete(key);
+    try { await loadData(); } catch (e) { lifecycleNotice('Inventory refresh failed: ' + e.message, true); }
+    renderInventory();
   }
 }
 
@@ -929,21 +975,10 @@ function initApp() {
       syncLogsBodyHeight();
     }
   });
-  if (typeof Terminal !== 'undefined') {
-    runSelfTests();
-  } else {
-    const xtermCheck = setInterval(() => {
-      if (typeof Terminal !== 'undefined') {
-        clearInterval(xtermCheck);
-        runSelfTests();
-      }
-    }, 100);
-    setTimeout(() => clearInterval(xtermCheck), 5000);
-  }
 
-  loadData();
+  loadData().catch(e => lifecycleNotice('Inventory failed: ' + e.message, true));
   // Periodic stats refresh (current CPU/mem usage) — only on All containers tab
-  setInterval(fetchStats, 5000);
+  setInterval(() => { if (resourcePolling && !document.hidden) fetchStats(); }, 5000);
   // Periodic chart data refresh — only when metrics tab is active
   setInterval(refreshCharts, 10000);
 }

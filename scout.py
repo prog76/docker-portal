@@ -51,6 +51,8 @@ from zoneinfo import ZoneInfo
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from portal_web import resolve_web_endpoints
+from portal_lifecycle import execute_lifecycle
 
 try:
     import asyncio
@@ -137,6 +139,7 @@ def cron_check_and_start(app):
     now_local = (now_utc.astimezone(CRON_TIMEZONE) if CRON_TIMEZONE else
                  now_utc.replace(tzinfo=None) + datetime.timedelta(hours=CRON_TZ_OFFSET))
 
+    app.ensure_inventory(max_age=30)
     with app.lock:
         containers = list(app.containers)
 
@@ -346,19 +349,23 @@ def docker_containers(docker_host="unix:///var/run/docker.sock"):
     env["DOCKER_HOST"] = docker_host
     r = subprocess.run(["docker", "ps", "-a", "-q"], capture_output=True, text=True, timeout=20, env=env)
     if r.returncode != 0:
-        return []
+        raise RuntimeError("Docker inventory failed: " + r.stderr.strip()[:300])
     out = []
-    for cid in r.stdout.split():
-        r = subprocess.run(
-            ["docker", "inspect", "--type", "container", "--format", "{{json .}}", cid],
-            capture_output=True, text=True, timeout=20, env=env,
+    ids = r.stdout.split()
+    inspected = []
+    for offset in range(0, len(ids), 100):
+        batch = subprocess.run(
+            ["docker", "inspect", "--type", "container", *ids[offset:offset + 100]],
+            capture_output=True, text=True, timeout=30, env=env,
         )
-        if r.returncode != 0:
-            continue
+        # Containers can disappear between list and inspect.
         try:
-            c = json.loads(r.stdout)
-        except json.JSONDecodeError:
-            continue
+            inspected.extend(json.loads(batch.stdout or "[]"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Invalid Docker inspect response") from exc
+        if batch.returncode and not batch.stdout.strip():
+            raise RuntimeError("Docker inspect failed: " + batch.stderr.strip()[:300])
+    for c in inspected:
         cfg = c.get("Config", {}) or {}
         net = c.get("NetworkSettings", {}) or {}
         ports = []
@@ -678,6 +685,10 @@ class App:
         self.results = {}
         self.slug_to_name = {}
         self.socket_to_host = {}
+        self.inventory_lock = threading.Lock()
+        self.inventory_time = 0.0
+        self.lifecycle_lock = threading.Lock()
+        self.lifecycle_pending = set()
         self.stop = threading.Event()
         self.resource_metrics_cache = ""
         self.resource_metrics_cache_time = 0.0
@@ -685,6 +696,11 @@ class App:
         # Start cron scheduler background thread
         self._cron_thread = threading.Thread(target=cron_loop, args=(self,), daemon=True)
         self._cron_thread.start()
+
+    def ensure_inventory(self, max_age=5):
+        with self.inventory_lock:
+            if time.monotonic() - self.inventory_time >= max_age:
+                self.refresh_targets()
 
     def refresh_targets(self):
         all_containers = []
@@ -702,6 +718,7 @@ class App:
             for t in targets:
                 if not t.get("container"):
                     self.slug_to_name[slug(f"static:{t['host']}:{t['port']}")] = f"static:{t['host']}:{t['port']}"
+            self.inventory_time = time.monotonic()
         return len(targets)
 
     def get_resource_metrics(self):
@@ -716,7 +733,7 @@ class App:
             # Refresh container list so recently started/stopped containers are
             # reflected in the uptime metric sign.
             try:
-                self.refresh_targets()
+                self.ensure_inventory()
             except Exception:
                 pass
             text = resource_metrics_prometheus(self)
@@ -1232,6 +1249,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, self.app.chart_svg(slug_name, metric, filters), "image/svg+xml")
             return
         if path == "/api/containers":
+            try:
+                self.app.ensure_inventory()
+            except Exception as exc:
+                self._send(503, "Inventory unavailable: " + str(exc), "text/plain")
+                return
             with self.app.lock:
                 containers = list(self.app.containers)
                 targets = list(self.app.targets)
@@ -1251,7 +1273,8 @@ class Handler(BaseHTTPRequestHandler):
                 prom_port = labels.get("prometheus.io/port")
                 prom_path = labels.get("prometheus.io/path") or "/metrics"
                 ingress_host = INGRESS_HOSTS.get(socket)
-                has_web = bool(ingress_host and published_ports)
+                web_endpoints = resolve_web_endpoints(c, ingress_host or "")
+                has_web = bool(web_endpoints)
                 out.append({
                     "name": c["name"],
                     "image": c.get("image", "—"),
@@ -1264,6 +1287,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ingress_host": ingress_host or "",
                     "has_metrics": labels.get('prometheus.io/scrape') == 'true',
                     "has_web": has_web,
+                    "web_endpoints": web_endpoints,
                     "started_at": c.get("started_at", ""),
                     "compose_project": c.get("compose_project", ""),
                     "compose_service": c.get("compose_service", ""),
@@ -1282,20 +1306,39 @@ class Handler(BaseHTTPRequestHandler):
             socket = urllib.parse.unquote(parts[0])
             container = urllib.parse.unquote(parts[1])
             import subprocess
+            query = urllib.parse.parse_qs(parsed.query)
+            follow = query.get("follow", ["0"])[0] == "1"
             try:
                 docker_host = self.app.socket_to_host.get(socket, socket if socket != "local" else "unix:///var/run/docker.sock")
                 cmd = ["docker"]
                 if socket != "local":
                     cmd += ["--host", docker_host]
-                cmd += ["logs", "--tail", "200", container]
-                out = subprocess.run(
-                    cmd,
-                    capture_output=True, text=True, timeout=10,
-                )
-                body = out.stdout
-                if out.stderr:
-                    body += "\n--- STDERR ---\n" + out.stderr
-                self._send(200, body, "text/plain; charset=utf-8")
+                cmd += ["logs", "--timestamps", "--tail", "200"]
+                if follow:
+                    cmd.append("--follow")
+                cmd.append(container)
+                if follow:
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+                    try:
+                        for line in proc.stdout:
+                            self.wfile.write(line.encode("utf-8"))
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    finally:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                else:
+                    out = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                    body = out.stdout
+                    if out.stderr:
+                        body += "\n--- STDERR ---\n" + out.stderr
+                    self._send(200, body, "text/plain; charset=utf-8")
             except subprocess.TimeoutExpired:
                 self._send(504, "docker logs timed out", "text/plain")
             except FileNotFoundError:
@@ -1304,39 +1347,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, str(e), "text/plain")
             return
         if path.startswith("/api/container/"):
-            rest = path[len("/api/container/"):]
-            parts = rest.split("/", 2)
-            if len(parts) != 3:
-                self._send(400, "use /api/container/<socket>/<container>/<action>")
-                return
-            socket = urllib.parse.unquote(parts[0])
-            container = urllib.parse.unquote(parts[1])
-            action = parts[2]
-            if action not in ("start", "stop", "restart"):
-                self._send(400, "action must be start/stop/restart")
-                return
-            import subprocess
-            try:
-                docker_host = self.app.socket_to_host.get(socket, socket if socket != "local" else "unix:///var/run/docker.sock")
-                cmd = ["docker"]
-                if socket != "local":
-                    cmd += ["--host", docker_host]
-                cmd += [action, container]
-                out = subprocess.run(
-                    cmd,
-                    capture_output=True, text=True, timeout=15,
-                )
-                body = out.stdout
-                if out.stderr:
-                    body += "\n--- STDERR ---\n" + out.stderr
-                status = 200 if out.returncode == 0 else 500
-                self._send(status, body, "text/plain; charset=utf-8")
-            except subprocess.TimeoutExpired:
-                self._send(504, "docker " + action + " timed out", "text/plain")
-            except FileNotFoundError:
-                self._send(500, "docker binary not found", "text/plain")
-            except Exception as e:
-                self._send(500, str(e), "text/plain")
+            self._send(405, "Use POST for container actions", "text/plain")
             return
         if path.startswith("/api/stats/"):
             rest = path[len("/api/stats/"):]
@@ -1411,6 +1422,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        if path.startswith("/api/container/"):
+            parts = path[len("/api/container/"):].split("/")
+            if len(parts) != 3:
+                self._send(400, "Use /api/container/<socket>/<container>/<action>", "text/plain")
+                return
+            socket, container, action = map(urllib.parse.unquote, parts)
+            status, body = execute_lifecycle(self.app, socket, container, action)
+            self._send(status, body, "text/plain; charset=utf-8")
+            return
         m = re.match(r"^/api/forget/([^/]+)(?:/(.+))?$", path)
         if m:
             slug_name = urllib.parse.unquote(m.group(1))
@@ -1458,7 +1478,8 @@ App.chart_svg = chart_svg
 
 def main():
     app = App()
-    n = app.refresh_targets()
+    app.ensure_inventory()
+    n = len(app.targets)
     server = ThreadingHTTPServerReuse(("0.0.0.0", LISTEN_PORT), Handler)
     Handler.app = app
     print(f"docker-portal: listening on :{LISTEN_PORT} ({n} target(s))", flush=True)
