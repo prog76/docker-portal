@@ -25,7 +25,7 @@
 #   docker-portal.cron.schedule=<cron expression>  — marks container as cron-started
 services:
   docker-portal:
-    image: ghcr.io/prog76/docker-portal:latest
+    image: ghcr.io/prog76/docker-portal:0.2.0
     container_name: docker-portal
     network_mode: host
     restart: unless-stopped
